@@ -1,0 +1,141 @@
+services:
+  orders-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: orders
+      POSTGRES_USER: market
+      POSTGRES_PASSWORD: market
+    volumes:
+      - orders-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U market -d orders"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  payments-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: market
+      POSTGRES_PASSWORD: market
+    volumes:
+      - payments-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U market -d payments"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4.1-management
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: market
+      RABBITMQ_DEFAULT_PASS: market
+    ports:
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  orders:
+    build:
+      context: .
+      args:
+        SERVICE: orders
+    environment:
+      DATABASE_URL: postgres://market:market@orders-db:5432/orders?sslmode=disable
+      AMQP_URL: amqp://market:market@rabbitmq:5672/
+      HTTP_ADDR: ':8081'
+    depends_on:
+      orders-db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  payments:
+    build:
+      context: .
+      args:
+        SERVICE: payments
+    environment:
+      DATABASE_URL: postgres://market:market@payments-db:5432/payments?sslmode=disable
+      AMQP_URL: amqp://market:market@rabbitmq:5672/
+      HTTP_ADDR: ':8082'
+    depends_on:
+      payments-db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8082/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: .
+      args:
+        SERVICE: gateway
+    environment:
+      ORDERS_URL: http://orders:8081
+      PAYMENTS_URL: http://payments:8082
+      HTTP_ADDR: ':8080'
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      orders:
+        condition: service_healthy
+      payments:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  verifier:
+    profiles: [test]
+    image: golang:1.23-alpine
+    working_dir: /src
+    environment:
+      BASE_URL: http://gateway:8080
+      RABBIT_API: http://rabbitmq:15672
+    volumes:
+      - .:/src:ro
+    command: ["go", "test", "-v", "-count=1", "-parallel=12", "./tests", "-args", "-smoke"]
+    depends_on:
+      gateway:
+        condition: service_healthy
+
+  newman:
+    profiles: [test]
+    image: postman/newman:alpine
+    volumes:
+      - ./api:/etc/newman:ro
+    command: ["run", "/etc/newman/VyshMarket.postman_collection.json", "--env-var", "baseUrl=http://gateway:8080", "--delay-request", "300"]
+    depends_on:
+      gateway:
+        condition: service_healthy
+
+volumes:
+  orders-data:
+  payments-data:
+  rabbit-data:
